@@ -1,0 +1,1137 @@
+
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+===============================================================================
+AXIOMES BASE LABS
+STE-58 — ADAPTIVE SCIENTIFIC COMPUTING ENGINE
+===============================================================================
+
+Architecture:
+    1. STE-57 : NLS 2D + Split-Step Fourier + potentiels + Moire
+    2. Observables : energie, masse, RMS, transport, FFT, entropie
+    3. Active Learning : Gaussian Process + Expected Improvement
+    4. Scientific Database : HDF5 + metadonnees + SHA-256
+
+Objectif:
+    Explorer adaptativement les regimes dynamiques et les espaces
+    de parametres sans conserver systematiquement les champs complets.
+
+Dependencies:
+    numpy
+    scipy
+    h5py
+
+Important:
+    - Le modele NLS est un modele numerique classique.
+    - Le descripteur de Moire n'est pas un invariant topologique.
+    - Running/Pinning est une classification operationnelle.
+    - L'apprentissage actif optimise une fonction objectif explicite.
+===============================================================================
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import platform
+import uuid
+
+from dataclasses import dataclass, asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import h5py
+import numpy as np
+
+from scipy.fft import fft2, ifft2, fftfreq
+from scipy.stats import qmc
+from scipy.linalg import solve_triangular
+from scipy.special import ndtr
+
+
+VERSION = "1.0.0"
+DATABASE = "STE58_DATABASE.h5"
+
+
+# =============================================================================
+# 1. CONFIGURATION
+# =============================================================================
+
+@dataclass
+class SimulationConfig:
+
+    Lx: float = 40.0
+    Ly: float = 40.0
+
+    Nx: int = 128
+    Ny: int = 128
+
+    beta: float = 1.0
+    gamma: float = 5e-5
+
+    v0x: float = 0.3
+    v0y: float = 0.0
+
+    potential_amplitude: float = 0.05
+    potential_sigma: float = 5.0
+
+    dt: float = 0.02
+    n_steps: int = 500
+
+    seed: int = 20261226
+
+    moire_size: int = 64
+
+
+    def validate(self):
+
+        if self.Nx < 16 or self.Ny < 16:
+            raise ValueError("Resolution trop faible.")
+
+        if self.Lx <= 0 or self.Ly <= 0:
+            raise ValueError("Dimensions spatiales invalides.")
+
+        if self.dt <= 0 or self.n_steps < 1:
+            raise ValueError("Parametres temporels invalides.")
+
+        if self.gamma < 0:
+            raise ValueError("Gamma doit etre positif ou nul.")
+
+        if self.moire_size < 8:
+            raise ValueError("Resolution Moire insuffisante.")
+
+
+# =============================================================================
+# 2. SOLVER STE-57 : NLS 2D
+# =============================================================================
+
+class SolitonAutonome2D:
+
+    """
+    Equation:
+
+    dpsi/dt = i(0.5 Laplacien(psi)
+                 + beta |psi|² psi
+                 - V psi) - gamma psi
+
+    Integrateur:
+        Split-Step Fourier symetrique.
+
+    Le potentiel est suppose reel et independant du temps.
+    """
+
+    def __init__(
+        self,
+        config: SimulationConfig,
+        potentiel: np.ndarray | None = None
+    ):
+
+        config.validate()
+
+        self.cfg = config
+
+        self.x = np.linspace(
+            -config.Lx / 2,
+            config.Lx / 2,
+            config.Nx,
+            endpoint=False
+        )
+
+        self.y = np.linspace(
+            -config.Ly / 2,
+            config.Ly / 2,
+            config.Ny,
+            endpoint=False
+        )
+
+        self.dx = self.x[1] - self.x[0]
+        self.dy = self.y[1] - self.y[0]
+
+        self.X, self.Y = np.meshgrid(
+            self.x,
+            self.y,
+            indexing="ij"
+        )
+
+        kx = 2 * np.pi * fftfreq(config.Nx, d=self.dx)
+        ky = 2 * np.pi * fftfreq(config.Ny, d=self.dy)
+
+        KX, KY = np.meshgrid(kx, ky, indexing="ij")
+
+        self.K2 = KX**2 + KY**2
+
+        if potentiel is None:
+
+            A = config.potential_amplitude
+            sigma = config.potential_sigma
+
+            self.V = -A * np.exp(
+                -(self.X**2 + self.Y**2) / (2 * sigma**2)
+            )
+
+        else:
+
+            self.V = np.asarray(potentiel, dtype=float)
+
+        if self.V.shape != (config.Nx, config.Ny):
+            raise ValueError("Dimensions du potentiel incorrectes.")
+
+        if not np.all(np.isfinite(self.V)):
+            raise ValueError("Potentiel non fini.")
+
+        rng = np.random.default_rng(config.seed)
+
+        R = np.sqrt(self.X**2 + self.Y**2)
+
+        psi0 = 1.0 / np.cosh(R)
+
+        phase = config.v0x * self.X + config.v0y * self.Y
+
+        self.psi = (
+            psi0 * np.exp(1j * phase)
+        ).astype(np.complex128)
+
+        self.exp_linear = np.exp(
+            -0.5j * self.K2 * config.dt / 2
+            -config.gamma * config.dt / 2
+        )
+
+        self.time = 0.0
+
+        self._validate_state()
+
+
+    def _validate_state(self):
+
+        if not np.all(np.isfinite(self.psi)):
+            raise FloatingPointError("Champ non fini.")
+
+        if not np.isfinite(np.max(np.abs(self.psi))):
+            raise FloatingPointError("Amplitude divergente.")
+
+
+    def step(self):
+
+        dt = self.cfg.dt
+
+        # Demi-pas lineaire
+        psi_hat = fft2(self.psi)
+
+        psi_hat *= self.exp_linear
+
+        psi = ifft2(psi_hat)
+
+        # Pas non lineaire et potentiel
+        nonlinear_phase = dt * (
+            self.cfg.beta * np.abs(psi)**2 - self.V
+        )
+
+        psi *= np.exp(1j * nonlinear_phase)
+
+        # Deuxieme demi-pas lineaire
+        psi_hat = fft2(psi)
+
+        psi_hat *= self.exp_linear
+
+        self.psi = ifft2(psi_hat)
+
+        self.time += dt
+
+        self._validate_state()
+
+        return self.psi
+
+
+    def run(self, callback=None, checkpoint_interval=25):
+
+        for i in range(self.cfg.n_steps):
+
+            self.step()
+
+            if callback is not None:
+                if (i + 1) % checkpoint_interval == 0:
+                    callback(self, i + 1)
+
+        return self.psi
+
+
+    def masse(self):
+
+        return float(
+            np.sum(np.abs(self.psi)**2) * self.dx * self.dy
+        )
+
+
+    def energie(self):
+
+        psi_hat = fft2(self.psi)
+
+        dx_psi = ifft2(
+            1j * 2 * np.pi *
+            fftfreq(self.cfg.Nx, d=self.dx)[:, None] * psi_hat
+        )
+
+        dy_psi = ifft2(
+            1j * 2 * np.pi *
+            fftfreq(self.cfg.Ny, d=self.dy)[None, :] * psi_hat
+        )
+
+        density = np.abs(self.psi)**2
+
+        kinetic = 0.5 * np.sum(
+            np.abs(dx_psi)**2 + np.abs(dy_psi)**2
+        ) * self.dx * self.dy
+
+        nonlinear = -0.5 * self.cfg.beta * np.sum(
+            density**2
+        ) * self.dx * self.dy
+
+        potential = np.sum(
+            self.V * density
+        ) * self.dx * self.dy
+
+        return float(kinetic + nonlinear + potential)
+
+
+    def centre(self):
+
+        density = np.abs(self.psi)**2
+
+        total = np.sum(density)
+
+        if total <= 1e-30:
+            raise FloatingPointError("Masse numerique nulle.")
+
+        cx = np.sum(self.X * density) / total
+        cy = np.sum(self.Y * density) / total
+
+        return float(cx), float(cy)
+
+
+    def rayon_rms(self):
+
+        cx, cy = self.centre()
+
+        density = np.abs(self.psi)**2
+
+        total = np.sum(density)
+
+        r2 = np.sum(
+            ((self.X - cx)**2 + (self.Y - cy)**2) * density
+        ) / total
+
+        return float(np.sqrt(max(0.0, r2)))
+
+
+# =============================================================================
+# 3. OBSERVABLES ET TRANSPORT
+# =============================================================================
+
+class ObservableExtractor:
+
+    def __init__(self):
+
+        self.previous_centre = None
+        self.previous_time = None
+        self.previous_mass = None
+
+
+    def extract(self, solver: SolitonAutonome2D):
+
+        psi = solver.psi
+
+        density = np.abs(psi)**2
+
+        mass = solver.masse()
+
+        energy = solver.energie()
+
+        centre = solver.centre()
+
+        radius = solver.rayon_rms()
+
+        velocity = 0.0
+
+        if self.previous_centre is not None:
+
+            dt = solver.time - self.previous_time
+
+            if dt > 0:
+
+                velocity = float(
+                    np.linalg.norm(
+                        np.asarray(centre) -
+                        np.asarray(self.previous_centre)
+                    ) / dt
+                )
+
+        # Entropie spectrale normalisee
+        spectrum = np.abs(fft2(psi))**2
+
+        probabilities = spectrum.ravel()
+
+        total_spectrum = np.sum(probabilities)
+
+        if total_spectrum > 0:
+
+            probabilities /= total_spectrum
+
+            probabilities = probabilities[
+                probabilities > 0
+            ]
+
+            spectral_entropy = float(
+                -np.sum(
+                    probabilities * np.log(probabilities)
+                )
+            )
+
+            spectral_entropy /= np.log(spectrum.size)
+
+        else:
+
+            spectral_entropy = 0.0
+
+        # Frequence spectrale dominante
+        spectrum_mean = np.mean(spectrum)
+
+        peak_index = np.unravel_index(
+            np.argmax(spectrum),
+            spectrum.shape
+        )
+
+        kx = fftfreq(solver.cfg.Nx, d=solver.dx)
+        ky = fftfreq(solver.cfg.Ny, d=solver.dy)
+
+        dominant_frequency = float(
+            np.sqrt(
+                kx[peak_index[0]]**2 +
+                ky[peak_index[1]]**2
+            )
+        )
+
+        # Amplitude maximale
+        amplitude = float(np.max(np.abs(psi)))
+
+        # Variation de masse
+        mass_variation = None
+
+        if self.previous_mass is not None:
+
+            mass_variation = float(
+                (mass - self.previous_mass) /
+                max(abs(self.previous_mass), 1e-30)
+            )
+
+        # Gradient du potentiel
+        gx, gy = np.gradient(
+            solver.V,
+            solver.dx,
+            solver.dy
+        )
+
+        gradient = np.sqrt(gx**2 + gy**2)
+
+        force_effective = float(
+            np.sum(density * gradient) /
+            max(np.sum(density), 1e-30)
+        )
+
+        # Classification operationnelle
+        if force_effective < 1e-12:
+
+            transport = "UNDETERMINED"
+
+        elif velocity > 1e-4 and amplitude > 1e-10:
+
+            transport = "RUNNING"
+
+        elif velocity <= 1e-4:
+
+            transport = "PINNING_CANDIDATE"
+
+        else:
+
+            transport = "UNDETERMINED"
+
+        self.previous_centre = centre
+        self.previous_time = solver.time
+        self.previous_mass = mass
+
+        return {
+
+            "time": float(solver.time),
+
+            "energy": energy,
+
+            "mass": mass,
+
+            "radius_rms": radius,
+
+            "center_x": centre[0],
+
+            "center_y": centre[1],
+
+            "velocity": velocity,
+
+            "spectral_entropy": spectral_entropy,
+
+            "dominant_frequency": dominant_frequency,
+
+            "amplitude_max": amplitude,
+
+            "mass_relative_variation": mass_variation,
+
+            "effective_potential_gradient": force_effective,
+
+            "transport_regime": transport,
+
+        }
+
+
+# =============================================================================
+# 4. SIGNATURE REDUITE
+# =============================================================================
+
+def physical_signature(observables):
+
+    keys = [
+
+        "energy",
+        "mass",
+        "radius_rms",
+        "velocity",
+        "spectral_entropy",
+        "dominant_frequency",
+        "amplitude_max",
+
+    ]
+
+    return np.asarray(
+        [observables[k] for k in keys],
+        dtype=np.float64
+    )
+
+
+# =============================================================================
+# 5. BASE SCIENTIFIQUE HDF5
+# =============================================================================
+
+class ScientificDatabase:
+
+    def __init__(self, path=DATABASE):
+
+        self.path = Path(path)
+
+        self.path.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        with h5py.File(self.path, "a") as f:
+
+            f.attrs["engine"] = "STE-58"
+
+            f.attrs["version"] = VERSION
+
+            f.attrs["created_utc"] = datetime.now(
+                timezone.utc
+            ).isoformat()
+
+            f.require_group("simulations")
+
+
+    @staticmethod
+    def fingerprint(config, observables):
+
+        payload = json.dumps(
+            {
+                "config": asdict(config),
+                "observables": observables,
+                "version": VERSION
+            },
+            sort_keys=True,
+            default=str
+        )
+
+        return hashlib.sha256(
+            payload.encode("utf-8")
+        ).hexdigest()
+
+
+    def save(
+        self,
+        config,
+        observables,
+        signature,
+        checkpoints=None
+    ):
+
+        fingerprint = self.fingerprint(
+            config,
+            observables
+        )
+
+        sim_id = str(uuid.uuid4())
+
+        with h5py.File(self.path, "a") as f:
+
+            group = f["simulations"].create_group(sim_id)
+
+            group.attrs["fingerprint"] = fingerprint
+
+            group.attrs["timestamp_utc"] = datetime.now(
+                timezone.utc
+            ).isoformat()
+
+            group.attrs["version"] = VERSION
+
+            group.attrs["python"] = platform.python_version()
+
+            group.attrs["numpy"] = np.__version__
+
+            group.create_dataset(
+                "parameters_json",
+                data=json.dumps(asdict(config)),
+                dtype=h5py.string_dtype("utf-8")
+            )
+
+            group.create_dataset(
+                "observables_json",
+                data=json.dumps(observables),
+                dtype=h5py.string_dtype("utf-8")
+            )
+
+            group.create_dataset(
+                "signature",
+                data=signature,
+                compression="gzip"
+            )
+
+            if checkpoints is not None:
+
+                group.create_dataset(
+                    "checkpoints",
+                    data=checkpoints,
+                    compression="gzip"
+                )
+
+        return sim_id
+
+
+    def load_training_data(self, objective_key="energy"):
+
+        X = []
+        y = []
+
+        with h5py.File(self.path, "r") as f:
+
+            for sim_id in f["simulations"]:
+
+                group = f["simulations"][sim_id]
+
+                signature = group["signature"][:]
+
+                raw = group["observables_json"][()]
+
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8")
+
+                observables = json.loads(raw)
+
+                if objective_key not in observables:
+                    continue
+
+                value = observables[objective_key]
+
+                if value is None or not np.isfinite(value):
+                    continue
+
+                X.append(signature)
+
+                y.append(float(value))
+
+        if not X:
+            return np.empty((0, 7)), np.empty(0)
+
+        return np.asarray(X), np.asarray(y)
+
+
+# =============================================================================
+# 6. GAUSSIAN PROCESS
+# =============================================================================
+
+class GaussianProcess:
+
+    """
+    Gaussian Process regression avec noyau RBF.
+
+    Hyperparametres fixes dans cette version.
+    La variance predictive sert a l'acquisition.
+    """
+
+    def __init__(
+        self,
+        length_scale=1.0,
+        noise=1e-6
+    ):
+
+        self.length_scale = length_scale
+        self.noise = noise
+
+        self.X = None
+        self.y = None
+        self.L = None
+        self.alpha = None
+
+        self.mean_y = 0.0
+        self.std_y = 1.0
+
+
+    def kernel(self, A, B):
+
+        distance = np.sum(
+            (A[:, None, :] - B[None, :, :])**2,
+            axis=2
+        )
+
+        return np.exp(
+            -0.5 * distance / self.length_scale**2
+        )
+
+
+    def fit(self, X, y):
+
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=float)
+
+        if X.ndim != 2 or y.ndim != 1:
+            raise ValueError("Dimensions GP invalides.")
+
+        if len(X) != len(y) or len(y) < 2:
+            raise ValueError("Deux observations minimum.")
+
+        if not np.all(np.isfinite(X)):
+            raise ValueError("X contient des valeurs non finies.")
+
+        if not np.all(np.isfinite(y)):
+            raise ValueError("y contient des valeurs non finies.")
+
+        self.mean_y = float(np.mean(y))
+
+        self.std_y = float(np.std(y))
+
+        if self.std_y < 1e-12:
+            self.std_y = 1.0
+
+        self.X = X
+
+        self.y = (y - self.mean_y) / self.std_y
+
+        K = self.kernel(X, X)
+
+        K += self.noise * np.eye(len(X))
+
+        self.L = np.linalg.cholesky(K)
+
+        self.alpha = solve_triangular(
+            self.L.T,
+            solve_triangular(
+                self.L,
+                self.y,
+                lower=True
+            ),
+            lower=False
+        )
+
+        return self
+
+
+    def predict(self, X_new):
+
+        X_new = np.atleast_2d(
+            np.asarray(X_new, dtype=float)
+        )
+
+        K_star = self.kernel(
+            X_new,
+            self.X
+        )
+
+        mean = K_star @ self.alpha
+
+        v = solve_triangular(
+            self.L,
+            K_star.T,
+            lower=True
+        )
+
+        variance = np.maximum(
+            1.0 - np.sum(v**2, axis=0),
+            1e-12
+        )
+
+        return (
+            mean * self.std_y + self.mean_y,
+            np.sqrt(variance) * self.std_y
+        )
+
+
+# =============================================================================
+# 7. EXPLORATION ACTIVE : EXPECTED IMPROVEMENT
+# =============================================================================
+
+class ActiveLearningEngine:
+
+    def __init__(
+        self,
+        parameter_bounds,
+        seed=20261226
+    ):
+
+        self.bounds = parameter_bounds
+
+        self.names = list(parameter_bounds)
+
+        self.lower = np.asarray(
+            [parameter_bounds[k][0] for k in self.names],
+            dtype=float
+        )
+
+        self.upper = np.asarray(
+            [parameter_bounds[k][1] for k in self.names],
+            dtype=float
+        )
+
+        if np.any(self.upper <= self.lower):
+            raise ValueError("Bornes invalides.")
+
+        self.rng = np.random.default_rng(seed)
+
+
+    def generate_candidates(self, n=512):
+
+        sampler = qmc.Sobol(
+            d=len(self.names),
+            scramble=True,
+            seed=int(self.rng.integers(0, 2**31))
+        )
+
+        unit = sampler.random(n)
+
+        physical = qmc.scale(
+            unit,
+            self.lower,
+            self.upper
+        )
+
+        return physical
+
+
+    @staticmethod
+    def expected_improvement(
+        mean,
+        std,
+        best,
+        xi=0.01
+    ):
+
+        std = np.maximum(std, 1e-12)
+
+        improvement = best - mean - xi
+
+        z = improvement / std
+
+        ei = (
+            improvement * ndtr(z)
+            +
+            std * np.exp(-0.5 * z**2) /
+            np.sqrt(2 * np.pi)
+        )
+
+        return np.maximum(ei, 0.0)
+
+
+    def suggest(
+        self,
+        X_train,
+        y_train,
+        n_candidates=512
+    ):
+
+        candidates = self.generate_candidates(
+            n_candidates
+        )
+
+        if len(y_train) < 3:
+
+            index = int(
+                self.rng.integers(len(candidates))
+            )
+
+            return self.to_dict(candidates[index]), None
+
+        # Normalisation des parametres physiques
+        X_scaled = (
+            X_train - self.lower
+        ) / (
+            self.upper - self.lower
+        )
+
+        C_scaled = (
+            candidates - self.lower
+        ) / (
+            self.upper - self.lower
+        )
+
+        gp = GaussianProcess(
+            length_scale=np.sqrt(len(self.names))
+        )
+
+        gp.fit(X_scaled, y_train)
+
+        mean, std = gp.predict(C_scaled)
+
+        acquisition = self.expected_improvement(
+            mean,
+            std,
+            np.min(y_train)
+        )
+
+        index = int(np.argmax(acquisition))
+
+        return (
+            self.to_dict(candidates[index]),
+            float(acquisition[index])
+        )
+
+
+    def to_dict(self, values):
+
+        return {
+            name: float(value)
+            for name, value in zip(
+                self.names,
+                values
+            )
+        }
+
+
+# =============================================================================
+# 8. EXECUTION D'UNE EXPERIENCE
+# =============================================================================
+
+def run_experiment(
+    config,
+    database,
+    save_checkpoints=False
+):
+
+    solver = SolitonAutonome2D(config)
+
+    extractor = ObservableExtractor()
+
+    checkpoints = []
+
+    def callback(solver, step):
+
+        obs = extractor.extract(solver)
+
+        if save_checkpoints:
+            checkpoints.append(
+                [
+                    obs["time"],
+                    obs["energy"],
+                    obs["mass"],
+                    obs["radius_rms"],
+                    obs["velocity"],
+                ]
+            )
+
+    solver.run(callback=callback)
+
+    final_observables = extractor.extract(solver)
+
+    signature = physical_signature(
+        final_observables
+    )
+
+    checkpoint_array = (
+        np.asarray(checkpoints)
+        if save_checkpoints and checkpoints
+        else None
+    )
+
+    sim_id = database.save(
+        config,
+        final_observables,
+        signature,
+        checkpoint_array
+    )
+
+    return {
+        "simulation_id": sim_id,
+        "observables": final_observables,
+        "signature": signature.tolist()
+    }
+
+
+# =============================================================================
+# 9. PLATEFORME STE-58
+# =============================================================================
+
+class STE58Engine:
+
+    def __init__(
+        self,
+        database_path=DATABASE
+    ):
+
+        self.database = ScientificDatabase(
+            database_path
+        )
+
+        self.logger = logging.getLogger("STE58")
+
+        if not self.logger.handlers:
+
+            logging.basicConfig(
+                level=logging.INFO,
+                format="%(asctime)s | %(levelname)s | %(message)s"
+            )
+
+
+    def simulate(self, config, save_checkpoints=False):
+
+        self.logger.info("Demarrage simulation STE-57.")
+
+        result = run_experiment(
+            config,
+            self.database,
+            save_checkpoints
+        )
+
+        self.logger.info(
+            "Simulation archivee : %s",
+            result["simulation_id"]
+        )
+
+        return result
+
+
+    def suggest_next(
+        self,
+        parameter_bounds,
+        objective="energy",
+        n_candidates=512,
+        seed=20261226
+    ):
+
+        X, y = self.database.load_training_data(
+            objective
+        )
+
+        if len(y) == 0:
+
+            raise ValueError(
+                "Aucune experience disponible pour entrainer le modele."
+            )
+
+        explorer = ActiveLearningEngine(
+            parameter_bounds,
+            seed
+        )
+
+        suggestion, acquisition = explorer.suggest(
+            X,
+            y,
+            n_candidates
+        )
+
+        return {
+            "suggested_parameters": suggestion,
+            "objective": objective,
+            "acquisition": acquisition,
+            "training_samples": len(y)
+        }
+
+
+# =============================================================================
+# 10. DEMONSTRATION
+# =============================================================================
+
+def main():
+
+    engine = STE58Engine()
+
+    config = SimulationConfig()
+
+    result = engine.simulate(
+        config,
+        save_checkpoints=True
+    )
+
+    print("\nSTE-58 RESULT")
+
+    print(
+        json.dumps(
+            result["observables"],
+            indent=2
+        )
+    )
+
+    print("\nSignature reduite :")
+
+    print(result["signature"])
+
+    bounds = {
+
+        "beta": (0.5, 2.0),
+
+        "gamma": (1e-5, 5e-4),
+
+        "v0x": (0.0, 1.0),
+
+        "v0y": (-0.5, 0.5),
+
+        "potential_amplitude": (0.0, 0.2),
+
+        "potential_sigma": (2.0, 10.0),
+
+    }
+
+    X, y = engine.database.load_training_data(
+        "energy"
+    )
+
+    if len(y) >= 3:
+
+        suggestion = engine.suggest_next(
+            bounds,
+            objective="energy"
+        )
+
+        print("\nPROCHAINE EXPERIENCE")
+
+        print(
+            json.dumps(
+                suggestion,
+                indent=2
+            )
+        )
+
+    else:
+
+        print(
+            "\nTrois experiences minimum necessaires "
+            "pour activer l'optimisation bayesienne."
+        )
+
+
+if __name__ == "__main__":
+
+    main()
