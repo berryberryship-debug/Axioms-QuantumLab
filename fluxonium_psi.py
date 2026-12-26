@@ -37,6 +37,16 @@ This is legitimate quantum physics. Any interpretation of that holonomy as
 "meaning", "experience", or "consciousness" remains speculative and is kept
 outside the physical model.
 
+CORRECTIONS (marquées "CORR" dans le code)
+------------------------------------------
+    Diélectrique : Nguyen et al., PRX 9, 041041 (2019), arXiv:1810.11006
+    QP jonction  : Pop et al., Nature 508, 369 (2014), doi:10.1038/nature13017
+    QP réseau    : Vool et al., arXiv:1406.1769
+    "T2_star_us" est conservé comme nom de colonne, mais contient une
+    estimation de type écho. Au point Φ0/2, le second ordre du bruit de flux
+    n'est pas modélisé : c'est une BORNE SUPÉRIEURE.
+    "entanglement_proxy" n'est pas une intrication : il dépend de f01/(8 EC).
+
 Dependencies
 ------------
 numpy, scipy, matplotlib
@@ -279,6 +289,20 @@ def anharmonicity(energies: np.ndarray) -> tuple[float, float]:
     return float(alpha), float(alpha_rel)
 
 
+def basis_convergence(
+    params: FluxoniumParams,
+    phi_ext: float = math.pi,
+    extra: int = 20,
+) -> float:
+    """CORR : écart maximal (GHz) des niveaux avec une base plus grande."""
+    bigger = FluxoniumParams(
+        **{**asdict(params), "N_basis": params.N_basis + extra}
+    )
+    a = solve_fluxonium(params, phi_ext).energies
+    b = solve_fluxonium(bigger, phi_ext).energies
+    return float(np.max(np.abs(a - b)))
+
+
 # ============================================================================
 # 4. COHERENCE / DÉCOHÉRENCE
 # ============================================================================
@@ -295,8 +319,9 @@ def T1_dielectric(
     x = f01 / (params.kB_h * params.T)
     coth = 1.0 / np.tanh(0.5 * x) if x > 1e-8 else 2.0 / x
 
+    # CORR : facteur 2π manquant.
     gamma_GHz = (
-        16.0 * params.EC * abs(n01) ** 2 / params.Q_diel * coth
+        32.0 * math.pi * params.EC * abs(n01) ** 2 / params.Q_diel * coth
     )
     return 1.0 / gamma_GHz * 1e-3 if gamma_GHz > 0 else 1e9
 
@@ -313,8 +338,9 @@ def T1_qp_junction(
     factor = math.sqrt(max(0.0, 2.0 * params.Delta / f01))
     boltz = math.exp(-min(700.0, f01 / (params.kB_h * params.T)))
 
+    # CORR : 8 EJ/(πħ) = 16 EJ quand EJ est donné en GHz (E/h).
     gamma_GHz = (
-        (8.0 * params.EJ / math.pi)
+        16.0 * params.EJ
         * factor
         * params.x_qp
         * abs(sin01) ** 2
@@ -336,8 +362,9 @@ def T1_qp_array(
     factor = math.sqrt(max(0.0, 2.0 * params.Delta / f01))
     boltz = math.exp(-min(700.0, f01 / (params.kB_h * params.T)))
 
+    # CORR : 8 EL/(πħ) = 16 EL quand EL est donné en GHz (E/h).
     gamma_GHz = (
-        (8.0 * params.EL / math.pi)
+        16.0 * params.EL
         * factor
         * params.x_qp
         * abs(phi01 / 2.0) ** 2
@@ -353,10 +380,15 @@ def T_phi_flux(
 ) -> float:
     """First-order phenomenological 1/f flux-noise estimate in microseconds."""
     A_rad = 2.0 * math.pi * A_phi
-    gamma_GHz = abs(d_omega_d_phi) * math.sqrt(2.0 * math.log(2.0)) * A_rad
+    # CORR : l'argument est une dérivée de fréquence (f), d'où le 2π ;
+    # convention écho sqrt(ln 2).
+    gamma_GHz = (
+        2.0 * math.pi * abs(d_omega_d_phi) * math.sqrt(math.log(2.0)) * A_rad
+    )
 
-    if gamma_GHz < 1e-12:
-        return 1e6
+    # CORR : dérivée numériquement nulle -> aucun terme de premier ordre.
+    if abs(d_omega_d_phi) < 1e-6 or gamma_GHz == 0:
+        return math.inf
 
     return 1.0 / gamma_GHz * 1e-3
 
@@ -374,9 +406,10 @@ def coherence_observables(
     n01 = matrix_element(state.n_op, state.evecs, 0, 1)
     phi01 = matrix_element(state.phi_op, state.evecs, 0, 1)
 
+    # CORR : la phase aux bornes de la jonction est phi - phi_ext.
     sin_half = unitary_function_of_hermitian(
         state.phi_op,
-        lambda x: np.sin(x / 2.0),
+        lambda x: np.sin((x - phi_ext) / 2.0),
     )
     sin01 = matrix_element(sin_half, state.evecs, 0, 1)
 
@@ -445,13 +478,14 @@ def local_fubini_study_metric(
 ) -> tuple[float, float]:
     """
     Discrete pure-state metric:
-        g ≈ (1 - F(phi, phi+dphi)) / dphi²
+        g ≈ (1 - F(phi - dphi/2, phi + dphi/2)) / dphi²
 
     This is a local information-geometric descriptor. The numerical prefactor
     depends on convention; we retain the convention explicitly here.
     """
-    psi0 = ground_state(params, phi_ext)
-    psip = ground_state(params, phi_ext + d_phi)
+    # CORR : différence centrée sur phi_ext.
+    psi0 = ground_state(params, phi_ext - d_phi / 2)
+    psip = ground_state(params, phi_ext + d_phi / 2)
 
     F = state_fidelity(psi0, psip)
     g = max(0.0, (1.0 - F) / (d_phi ** 2))
@@ -498,9 +532,9 @@ def geometric_descriptors(
 ) -> dict[str, float]:
     g, F = local_fubini_study_metric(params, phi_ext)
 
-    # A closed excursion around the flux coordinate.
-    path = np.linspace(phi_ext - 0.5 * math.pi, phi_ext + 0.5 * math.pi, 31)
-    path = np.concatenate([path, [path[0]]])
+    # CORR : une période complète (H est 2π-périodique) forme une vraie
+    # boucle. Avec H réel et un seul paramètre, on attend ici une phase nulle.
+    path = np.linspace(phi_ext - math.pi, phi_ext + math.pi, 61)
 
     gamma = berry_phase_loop(params, path)
 
@@ -747,7 +781,7 @@ def save_coherence_plot(
 
     fig, ax = plt.subplots(figsize=(9, 5.5))
     ax.semilogy(EJ, T1, lw=2, label=r"$T_1$")
-    ax.semilogy(EJ, T2, lw=2, ls="--", label=r"$T_2^*$")
+    ax.semilogy(EJ, T2, lw=2, ls="--", label=r"$T_2$ (borne sup.)")
     ax.set_xlabel(r"$E_J$ (GHz)")
     ax.set_ylabel("Temps (µs)")
     ax.set_title("Cohérence au sweet spot")
@@ -846,7 +880,7 @@ def json_safe(obj):
     if isinstance(obj, np.ndarray):
         return obj.tolist()
     if isinstance(obj, (np.floating, np.integer)):
-        return obj.item()
+        obj = obj.item()  # CORR : filtrer aussi les inf/nan NumPy.
     if isinstance(obj, float) and not np.isfinite(obj):
         return None
     return obj
@@ -901,8 +935,8 @@ def print_report(
     print(f"  f12                    : {physical['f12_GHz']:.6f} GHz")
     print(f"  anharmonicité          : {physical['alpha_GHz']:.6f} GHz")
     print(f"  T1 total               : {physical['T1_total_us']:.4g} µs")
-    print(f"  T2*                    : {physical['T2_star_us']:.4g} µs")
-    print(f"  dω/dφ                  : {physical['domega_dphi_GHz_per_rad']:.6g}")
+    print(f"  T2 (borne sup.)        : {physical['T2_star_us']:.4g} µs")
+    print(f"  df01/dφ                : {physical['domega_dphi_GHz_per_rad']:.6g}")
 
     print("\nGÉOMÉTRIE QUANTIQUE")
     print(f"  fidélité locale        : {geometry['fidelity_local']:.8f}")
@@ -948,6 +982,8 @@ def main() -> None:
 
     if args.levels < 3:
         raise SystemExit("--levels doit être >= 3.")
+    if args.levels >= args.basis:
+        raise SystemExit("--levels doit être < --basis.")
 
     params = FluxoniumParams(
         EC=args.EC,
@@ -962,6 +998,11 @@ def main() -> None:
 
     # ---- Point central : sweet spot Phi_ext = pi.
     phi_ext = math.pi
+
+    error = basis_convergence(params, phi_ext)
+    print(f"Convergence de la base : {error:.2e} GHz")
+    if error > 1e-6:
+        print("ATTENTION : augmenter --basis.")
 
     physical = coherence_observables(params, phi_ext)
     geometry = geometric_descriptors(params, phi_ext)
