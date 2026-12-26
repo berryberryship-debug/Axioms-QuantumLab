@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-STE-50 v2.2.0 (base v2.1.4.3) — RK4 EXPLICITE (z, ρ) AVEC MÉMOIRE PREISACH DISCRÈTE GELÉE PAR PAS
+STE-50 v2.2.1 (base v2.1.4.3) — RK4 EXPLICITE (z, ρ) AVEC MÉMOIRE PREISACH DISCRÈTE GELÉE PAR PAS
 
 Architecture et hypothèses explicites :
 - Intégration RK4 explicite des états continus (z, ρ) avec rétroaction du_eff/dt = du_ext/dt + η_u * dq/dt
@@ -14,6 +14,14 @@ Architecture et hypothèses explicites :
 - Comptage séparé de n_invalid_raw (toutes étapes) et invalid_raw_audits (enregistrés si audit_each_step=True).
 - Projection physique P optionnelle appliquée après l'audit de ρ_raw (avec alerte si erreur > 1e-8).
 - Exports complets : CSV, JSON (événements + résumé), NPY (ρ final) et journal texte.
+
+Limites d'interprétation :
+- Le gel de Preisach (et les termes |du| de Bouc-Wen) peut faire perdre l'ordre 4 du schéma RK4.
+- memory_enabled=False neutralise seulement Preisach ; Bouc-Wen reste actif.
+- I(A:B) compte aussi des corrélations classiques : ce n'est pas une mesure d'intrication.
+- Psi (moyenne à poids égaux) et topology_proxy (seuil 0.8) sont des conventions choisies.
+  topology_proxy n'est pas un invariant topologique.
+- Le dissipateur par défaut est une EXCITATION du qubit B (choix de modèle conservé).
 """
 
 import os
@@ -27,7 +35,7 @@ from dataclasses import dataclass, asdict, replace
 from datetime import datetime
 import numpy as np
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 TOL = 1e-12
 
 
@@ -490,10 +498,17 @@ def run_coupled_system(
         memory.z = z_next
         rho = rho_projected
 
+        # CORR : les valeurs "_end" sont évaluées sur l'état final accepté
+        # (z_next, rho), et non sur le prédicteur de l'étage 4 du RK4.
+        _, _, end_diag = coupled_rhs(
+            z_next, rho, t_end, memory, eta_u, g_coupling,
+            k_preisach, c_ops, feedback_enabled
+        )
+
         metrics = ste_metrics(
             rho, rho_ref,
-            stage_diagnostics["stage_4"]["k_eff"],
-            1 if stage_diagnostics["stage_4"]["k_eff"] > 0.8 else 0,
+            end_diag["k_eff"],
+            1 if end_diag["k_eff"] > 0.8 else 0,
         )
 
         metrics.update({
@@ -502,14 +517,14 @@ def run_coupled_system(
             "t_end": t_end,
             "u_eff_start": stage_diagnostics["stage_1"]["u_eff"],
             "u_eff_mid": stage_diagnostics["stage_2"]["u_eff"],
-            "u_eff_end": stage_diagnostics["stage_4"]["u_eff"],
+            "u_eff_end": end_diag["u_eff"],
             "q_start": stage_diagnostics["stage_1"]["q"],
-            "q_end": stage_diagnostics["stage_4"]["q"],
-            "dq_dt_end": stage_diagnostics["stage_4"]["dq_dt"],
+            "q_end": end_diag["q"],
+            "dq_dt_end": end_diag["dq_dt"],
             "z_start": z_start,
             "z_end": z_next,
             "k_eff_start": stage_diagnostics["stage_1"]["k_eff"],
-            "k_eff_end": stage_diagnostics["stage_4"]["k_eff"],
+            "k_eff_end": end_diag["k_eff"],
             "projection_error": projection_error,
             "raw_trace": raw_audit["trace"],
             "raw_trace_error": raw_audit["trace_error"],
@@ -536,6 +551,10 @@ def run_coupled_system(
         "feedback_enabled": feedback_enabled,
         "eta_u": eta_u,
         "g_coupling": g_coupling,
+        # CORR : paramètres nécessaires pour reproduire un export.
+        "gamma": gamma,
+        "memory_enabled": memory_enabled,
+        "project": project,
     }
 
 
@@ -619,6 +638,7 @@ def test_feedback_effect():
     print(f"Écart z   : {dz:.6e}")
     print(f"Écart rho : {drho:.6e}")
     print(f"Effet détecté : {'OUI' if effect_detected else 'NON'}")
+    assert effect_detected  # CORR : le test doit pouvoir échouer.
     print("OK\n")
     return {"delta_psi": dpsi, "delta_z": dz, "delta_rho": drho, "effect_detected": effect_detected}
 
@@ -687,6 +707,9 @@ def export_results(result, out_dir="output"):
             "g_coupling": result["g_coupling"],
             "eta_u": result["eta_u"],
             "feedback_enabled": result["feedback_enabled"],
+            "gamma": result["gamma"],
+            "memory_enabled": result["memory_enabled"],
+            "project": result["project"],
         },
         "final_metrics": {
             "q_end": last["q_end"],
@@ -722,7 +745,7 @@ def export_results(result, out_dir="output"):
     log_path = os.path.join(out_dir, "ste50_v2143_run_log.txt")
     with open(log_path, "w", encoding="utf-8") as f:
         f.write("=" * 70 + "\n")
-        f.write("STE-50 v2.1.4.3 — Journal d'exécution\n")
+        f.write(f"STE-50 v{__version__} — Journal d'exécution\n")
         f.write("=" * 70 + "\n\n")
         f.write(f"Date          : {timestamp}\n")
         f.write(f"Temps total   : {result['total_time']}\n")
